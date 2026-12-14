@@ -1,7 +1,15 @@
 import { JSDOM } from "jsdom";
+import { Script } from "node:vm";
 import type { Item, Theme } from "../shared/types.js";
 
-export type Grade = { score: number; max: number; details: Record<string, boolean> };
+export type Grade = {
+  score: number;
+  max: number;
+  details: Record<string, boolean>;
+  timedOut?: boolean;
+};
+
+const SCRIPT_TIMEOUT_MS = 2000;
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const settle = async (n = 6) => {
@@ -19,20 +27,36 @@ function extractInlineScripts(html: string): { markup: string; scripts: string[]
   return { markup, scripts };
 }
 
-async function loadAndRun(html: string, fetchImpl?: (url: string, opts?: any) => Promise<any>) {
+async function loadAndRun(
+  html: string,
+  fetchImpl?: (url: string, opts?: any) => Promise<any>,
+): Promise<{ dom: JSDOM; timedOut: boolean }> {
   const { markup, scripts } = extractInlineScripts(html);
   const dom = new JSDOM(markup, { runScripts: "dangerously", resources: "usable" });
   if (fetchImpl) (dom.window as any).fetch = fetchImpl;
+  // Kode siswa dijalanin lewat vm.Script.runInContext (bukan dom.window.eval) khusus
+  // biar dapet opsi `timeout`: ini satu-satunya cara resmi jsdom buat motong eksekusi
+  // sinkron yang nge-hang (infinite loop), lihat jsdom README bagian getInternalVMContext.
+  // CATATAN KEAMANAN: ini nahan HANG, bukan ESCAPE — Node sendiri bilang modul `vm`
+  // bukan security boundary, jadi kode yang sengaja nyoba kabur dari sandbox tetap
+  // berpotensi nyentuh proses Node asli. Jangan pakai buat kode yang gak dipercaya sama
+  // sekali tanpa isolasi proses/VM tambahan (lihat catatan di PR/README).
+  const context = dom.getInternalVMContext();
+  let timedOut = false;
   for (const code of scripts) {
     try {
-      dom.window.eval(code);
-    } catch {
-      // kode siswa boleh error, tetep lanjut ke pengecekan DOM apa adanya
+      new Script(code, { filename: "submission.js" }).runInContext(context, {
+        timeout: SCRIPT_TIMEOUT_MS,
+        displayErrors: false,
+      });
+    } catch (e: any) {
+      if (typeof e?.message === "string" && /timed out/i.test(e.message)) timedOut = true;
+      // kode siswa boleh error runtime biasa, tetep lanjut ke pengecekan DOM apa adanya
     }
     await settle(2);
   }
   await settle(8);
-  return dom;
+  return { dom, timedOut };
 }
 
 function textOf(el: Element | null): string {
@@ -51,8 +75,10 @@ export async function gradeT1(html: string, theme: Theme): Promise<Grade> {
     customCss: false,
     semantic: false,
   };
+  let timedOut = false;
   try {
-    const dom = await loadAndRun(html);
+    const { dom, timedOut: to } = await loadAndRun(html);
+    timedOut = to;
     const doc = dom.window.document;
     const cards = Array.from(doc.querySelectorAll(".card"));
     details.cards = theme.items.every((item) =>
@@ -84,12 +110,13 @@ export async function gradeT1(html: string, theme: Theme): Promise<Grade> {
   } catch {
     // biarin semua details false kalau HTML-nya bikin jsdom crash
   }
-  const score =
-    (details.cards ? 5 : 0) +
-    (details.navbarSearch ? 5 : 0) +
-    (details.customCss ? 5 : 0) +
-    (details.semantic ? 5 : 0);
-  return { score, max: 20, details };
+  const score = timedOut
+    ? 0
+    : (details.cards ? 5 : 0) +
+      (details.navbarSearch ? 5 : 0) +
+      (details.customCss ? 5 : 0) +
+      (details.semantic ? 5 : 0);
+  return { score, max: 20, details, timedOut };
 }
 
 function makeMockFetch(theme: Theme, favorites: Set<string>, calls: { url: string; method: string }[]) {
@@ -128,10 +155,12 @@ function isHidden(el: Element): boolean {
 
 export async function gradeT2(html: string, theme: Theme): Promise<Grade> {
   const details: Record<string, boolean> = { search: false, fetchRender: false, favorite: false };
+  let timedOut = false;
   try {
     const favorites = new Set<string>();
     const calls: { url: string; method: string }[] = [];
-    const dom = await loadAndRun(html, makeMockFetch(theme, favorites, calls));
+    const { dom, timedOut: to } = await loadAndRun(html, makeMockFetch(theme, favorites, calls));
+    timedOut = to;
     const doc = dom.window.document;
 
     // 1) fetch + render ulang dari respons
@@ -185,7 +214,8 @@ export async function gradeT2(html: string, theme: Theme): Promise<Grade> {
   } catch {
     // biarin semua details false kalau script-nya crash
   }
-  const score =
-    (details.search ? 10 : 0) + (details.fetchRender ? 15 : 0) + (details.favorite ? 10 : 0);
-  return { score, max: 35, details };
+  const score = timedOut
+    ? 0
+    : (details.search ? 10 : 0) + (details.fetchRender ? 15 : 0) + (details.favorite ? 10 : 0);
+  return { score, max: 35, details, timedOut };
 }

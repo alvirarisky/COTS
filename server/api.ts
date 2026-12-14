@@ -114,9 +114,9 @@ export async function handle(action: string, body: any): Promise<any> {
   if (action === "submit1") {
     if (run.t1.status === "done") throw Error("Tiket 1 sudah selesai.");
     const html = typeof body.html === "string" ? body.html.slice(0, 60000) : "";
-    const { score, max, details } = await gradeT1(html, run.theme);
+    const { score, max, details, timedOut } = await gradeT1(html, run.theme);
     const timeUp = Date.now() > run.t1.deadline;
-    const fallback = timeUp && score < max * 0.5;
+    const fallback = timedOut || (timeUp && score < max * 0.5);
     run.t1 = {
       status: "done",
       fallback,
@@ -139,9 +139,9 @@ export async function handle(action: string, body: any): Promise<any> {
   if (action === "submit2") {
     if (run.t2.status !== "active") throw Error("Tiket 2 belum aktif atau sudah selesai.");
     const html = typeof body.html === "string" ? body.html.slice(0, 80000) : "";
-    const { score, max, details } = await gradeT2(html, run.theme);
+    const { score, max, details, timedOut } = await gradeT2(html, run.theme);
     const timeUp = Date.now() > run.t2.deadline;
-    const fallback = timeUp && score < max * 0.5;
+    const fallback = timedOut || (timeUp && score < max * 0.5);
     run.t2 = {
       ...run.t2,
       status: "done",

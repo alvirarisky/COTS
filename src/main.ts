@@ -63,6 +63,20 @@ const TICKET_META = [
   { key: "t3" as const, title: "Tiket 3 — Sambungin ke Server", weight: 45 },
 ];
 
+// ---------- brand / progress ----------
+
+function brandMark(): string {
+  return `<div class="brand"><div class="stamp"><span class="t1">PT Startup</span><span class="t1">Kesiangan</span><span class="t2">est. kesiangan</span></div><span class="tag">COTS · Hari Pertama Magang</span></div>`;
+}
+
+function progressDots(run?: Run): string {
+  const segs = TICKET_META.map((t) => {
+    const st = run ? ((run as any)[t.key].status as string) : "todo";
+    return `<span class="seg ${st === "done" ? "done" : st === "active" ? "active" : ""}" title="${t.title}"></span>`;
+  }).join("");
+  return `<div class="progress-dots">${segs}</div>`;
+}
+
 // ---------- screens ----------
 
 function render() {
@@ -80,20 +94,40 @@ function renderLanding() {
   const el = document.createElement("div");
   el.className = "landing";
   el.innerHTML = `
+    <div class="sticky-note" aria-hidden="true"></div>
+    <svg class="coffee-cup" aria-hidden="true" width="64" height="64" viewBox="0 0 64 64" fill="none">
+      <path d="M12 24h32v16a12 12 0 0 1-12 12H24a12 12 0 0 1-12-12V24Z" stroke="#bfa787" stroke-width="2.2"/>
+      <path d="M44 28h4a7 7 0 0 1 0 14h-4" stroke="#bfa787" stroke-width="2.2"/>
+      <path d="M20 18c0-3 3-3 3-6M28 18c0-3 3-3 3-6M36 18c0-3 3-3 3-6" stroke="#fb7a5a" stroke-width="2" stroke-linecap="round"/>
+    </svg>
+    <div class="landing-top">${brandMark()}</div>
     <div class="landing-card">
-      <p class="eyebrow">PT STARTUP KESIANGAN</p>
+      ${progressDots()}
+      <p class="eyebrow">Tiga tiket, satu shift</p>
       <h1>Hari Pertama Magang</h1>
-      <p class="sub">Selamat datang, intern baru. Satu sesi, tiga tiket, satu demo klien besok jam 9 pagi. Isi dulu identitasmu.</p>
-      <form id="heroForm" class="hero-form">
+      <div class="intro-chat" id="introChat"></div>
+      <form id="heroForm" class="hero-form" style="display:none">
         <label>Nama lengkap<input name="name" required maxlength="80" autocomplete="off" /></label>
         <label>NIM<input name="student" required maxlength="40" autocomplete="off" /></label>
         <label>Kelas<input name="kelas" required maxlength="40" autocomplete="off" /></label>
-        <button type="submit">Mulai Magang</button>
+        <button type="submit" class="primary">Mulai Magang</button>
       </form>
       <p class="err" id="landingErr"></p>
     </div>`;
   app.appendChild(el);
+
+  const chatBox = el.querySelector<HTMLDivElement>("#introChat")!;
   const form = el.querySelector<HTMLFormElement>("#heroForm")!;
+  const row = (inner: string) =>
+    `<div class="row"><div class="avatar">R</div>${inner}</div>`;
+
+  chatBox.innerHTML = row(`<div class="typing-bubble"><div class="typing-dots"><span></span><span></span><span></span></div></div>`);
+  window.setTimeout(() => {
+    chatBox.innerHTML = row(
+      `<div class="intro-bubble">Selamat datang! 👋 Developer sebelumnya resign mendadak, project-nya nge-gantung. Klien udah booking demo besok jam 9 pagi 😬 lo lanjutin ya, gue pantengin dari sini! Isi dulu identitasmu.</div>`,
+    );
+    form.style.display = "flex";
+  }, 900);
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(form);
@@ -127,18 +161,25 @@ function renderLanding() {
 function renderShell(content: HTMLElement) {
   const wrap = document.createElement("div");
   wrap.className = "shell";
-  wrap.appendChild(renderChat());
+  const top = document.createElement("div");
+  top.className = "topbar";
+  top.innerHTML = `${brandMark()}${progressDots(save!.run)}`;
+  wrap.appendChild(top);
+  const body = document.createElement("div");
+  body.className = "shell-body";
+  body.appendChild(renderChat());
   const main = document.createElement("div");
   main.className = "main";
   main.appendChild(content);
-  wrap.appendChild(main);
+  body.appendChild(main);
+  wrap.appendChild(body);
   app.appendChild(wrap);
 }
 
 function renderChat(): HTMLElement {
   const panel = document.createElement("aside");
   panel.className = "chat";
-  panel.innerHTML = `<div class="chat-head">💬 Kak Rini <span class="dot online"></span></div><div class="chat-body" id="chatBody"></div>`;
+  panel.innerHTML = `<div class="chat-head">Kak Rini <span class="dot online"></span></div><div class="chat-body" id="chatBody"></div>`;
   const body = panel.querySelector("#chatBody")!;
   for (const m of save!.chat) {
     const bubble = document.createElement("div");
@@ -175,7 +216,7 @@ function renderBoard(): HTMLElement {
     </div>`;
   if (run.t1.status === "done" && run.t2.status === "done" && run.t3.status === "done") {
     const btn = document.createElement("button");
-    btn.textContent = "Lihat Kode Bukti Hasil →";
+    btn.textContent = "Lihat Kode Bukti Hasil";
     btn.className = "primary";
     btn.addEventListener("click", async () => {
       const { receipt, code } = await call("result", { token: save!.token });
@@ -393,7 +434,7 @@ function renderTicket3(): HTMLElement {
   async function loadQuestion() {
     if (run.t3.answers.length >= 6) {
       body.innerHTML = `<p>Semua soal selesai. Balik ke papan tugas buat ambil kode bukti hasil.</p>
-        <button id="toBoard" class="primary">Ke Papan Tugas →</button>`;
+        <button id="toBoard" class="primary">Ke Papan Tugas</button>`;
       body.querySelector("#toBoard")!.addEventListener("click", render);
       return;
     }
@@ -468,9 +509,9 @@ function renderTicket3(): HTMLElement {
 
   function showFeedback(correct: boolean, explanation: string) {
     body.innerHTML = `<div class="feedback ${correct ? "ok" : "bad"}">
-      <b>${correct ? "Benar! ✅" : "Belum tepat ❌"}</b>
+      <span class="stamp-label">${correct ? "BENAR" : "BELUM TEPAT"}</span>
       <p>${explanation}</p>
-      <button id="next" class="primary">Lanjut →</button>
+      <button id="next" class="primary">Lanjut</button>
     </div>`;
     body.querySelector("#next")!.addEventListener("click", () => {
       void loadQuestion();
