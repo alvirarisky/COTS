@@ -9,7 +9,11 @@ export type Grade = {
   timedOut?: boolean;
 };
 
-const SCRIPT_TIMEOUT_MS = 2000;
+// Dinaikin dari 2000ms: di produksi (100 siswa, 4 kelas) bisa ada cold start / kontensi CPU
+// yang bikin kode siswa yang sebenernya bener kena timeout palsu. 4000ms masih ngebatesin
+// infinite loop yang nyata (yang biasanya hang jauh lebih dari itu) tapi ngasih buffer lebih
+// buat kode lambat-tapi-valid.
+const SCRIPT_TIMEOUT_MS = 4000;
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const settle = async (n = 6) => {
@@ -32,7 +36,12 @@ async function loadAndRun(
   fetchImpl?: (url: string, opts?: any) => Promise<any>,
 ): Promise<{ dom: JSDOM; timedOut: boolean }> {
   const { markup, scripts } = extractInlineScripts(html);
-  const dom = new JSDOM(markup, { runScripts: "dangerously", resources: "usable" });
+  // CATATAN KEAMANAN: TANPA `resources: "usable"` dengan sengaja. Opsi itu bikin jsdom
+  // beneran nge-fetch <link>/<img>/dst dari HTML yang dikirim siswa, lewat jaringan
+  // server ini (SSRF) — siswa iseng bisa taro URL internal/aneh di HTML buat bikin
+  // server grading ngehit alamat atas nama server. Grading di sini cuma butuh baca teks
+  // <style> & struktur DOM, gak butuh resource eksternal beneran kesedot.
+  const dom = new JSDOM(markup, { runScripts: "dangerously" });
   if (fetchImpl) (dom.window as any).fetch = fetchImpl;
   // Kode siswa dijalanin lewat vm.Script.runInContext (bukan dom.window.eval) khusus
   // biar dapet opsi `timeout`: ini satu-satunya cara resmi jsdom buat motong eksekusi
@@ -43,19 +52,51 @@ async function loadAndRun(
   // sekali tanpa isolasi proses/VM tambahan (lihat catatan di PR/README).
   const context = dom.getInternalVMContext();
   let timedOut = false;
-  for (const code of scripts) {
-    try {
-      new Script(code, { filename: "submission.js" }).runInContext(context, {
-        timeout: SCRIPT_TIMEOUT_MS,
-        displayErrors: false,
-      });
-    } catch (e: any) {
-      if (typeof e?.message === "string" && /timed out/i.test(e.message)) timedOut = true;
-      // kode siswa boleh error runtime biasa, tetep lanjut ke pengecekan DOM apa adanya
+  // CATATAN KEAMANAN/STABILITAS: try/catch di bawah cuma nangkep error yang kelempar
+  // SINKRON dari runInContext. Kalau kode siswa manggil fungsi async dan promise-nya reject
+  // tanpa .catch, itu jadi "unhandled rejection" di LUAR try/catch ini. Default Node (>=15)
+  // buat unhandled rejection adalah CRASH SELURUH PROSES.
+  //
+  // process.on('unhandledRejection', ...) ITU LISTENER GLOBAL, bukan per-invocation — kalau
+  // cuma dipasang sekali pakai .on() dan gak dicabut, dia numpuk tiap submission yang
+  // diproses di warm lambda instance yang sama. Makanya di bawah ini:
+  //   1. Dipasang pakai process.once(), BUKAN .on() — otomatis gak numpuk kalau gak pernah
+  //      fire. Begitu dia fire, langsung di-"arm" ulang (register once lagi) SELAMA grading
+  //      submission ini masih jalan (`active` masih true), jadi tetep bisa nangkep rejection
+  //      kedua/ketiga dalam window yang sama tanpa balik ke .on() yang numpuk.
+  //   2. process.removeListener() dijalanin di finally — jalan di SEMUA jalur keluar
+  //      (sukses, exception sinkron dari loop, maupun timeout), bukan cuma jalur sukses.
+  //   3. KETERBATASAN JUJUR: Node gak kasih cara resmi buat tau "unhandled rejection ini
+  //      asalnya dari grading submission yang MANA" (gak ada execution-context id yang
+  //      nempel ke reject event). Kalau Vercel kebetulan ngejalanin 2 invocation BENERAN
+  //      bersamaan (concurrent, bukan warm-reuse berurutan) di proses yang sama, listener
+  //      submission A secara teori bisa "nangkep" rejection dari submission B. Ini SECARA
+  //      DESAIN gak merusak skor: handler-nya no-op (gak pernah dipake buat ngitung apa
+  //      pun), skor tetep 100% dari hasil baca DOM apa adanya — dampak terburuknya cuma
+  //      "satu rejection yang gak relevan ikut ke-swallow", bukan kebocoran skor/data.
+  let active = true;
+  const onRejection = () => {
+    if (active) process.once("unhandledRejection", onRejection);
+  };
+  process.once("unhandledRejection", onRejection);
+  try {
+    for (const code of scripts) {
+      try {
+        new Script(code, { filename: "submission.js" }).runInContext(context, {
+          timeout: SCRIPT_TIMEOUT_MS,
+          displayErrors: false,
+        });
+      } catch (e: any) {
+        if (typeof e?.message === "string" && /timed out/i.test(e.message)) timedOut = true;
+        // kode siswa boleh error runtime biasa, tetep lanjut ke pengecekan DOM apa adanya
+      }
+      await settle(2);
     }
-    await settle(2);
+    await settle(8);
+  } finally {
+    active = false;
+    process.removeListener("unhandledRejection", onRejection);
   }
-  await settle(8);
   return { dom, timedOut };
 }
 
@@ -68,6 +109,10 @@ function priceMatches(text: string, price: number): boolean {
   return normalized.includes(String(price));
 }
 
+function containsCI(haystack: string, needle: string): boolean {
+  return haystack.toLowerCase().includes(needle.toLowerCase());
+}
+
 export async function gradeT1(html: string, theme: Theme): Promise<Grade> {
   const details: Record<string, boolean> = {
     cards: false,
@@ -76,23 +121,28 @@ export async function gradeT1(html: string, theme: Theme): Promise<Grade> {
     semantic: false,
   };
   let timedOut = false;
+  let cardsMatched = 0;
   try {
     const { dom, timedOut: to } = await loadAndRun(html);
     timedOut = to;
     const doc = dom.window.document;
     const cards = Array.from(doc.querySelectorAll(".card"));
-    details.cards = theme.items.every((item) =>
+    // Partial credit per item (bukan all-or-nothing): satu typo kecil (beda kapitalisasi,
+    // misal) cuma bikin item itu aja yang gak kehitung, bukan ngilangin 5 poin sekaligus.
+    // Perbandingan teks case-insensitive buat alasan yang sama.
+    cardsMatched = theme.items.filter((item) =>
       cards.some((card) => {
         const text = textOf(card);
         const badge = card.querySelector(".badge");
         return (
-          text.includes(item.name) &&
+          containsCI(text, item.name) &&
           priceMatches(text, item.price) &&
           !!badge &&
-          textOf(badge).includes(item.category)
+          containsCI(textOf(badge), item.category)
         );
       }),
-    );
+    ).length;
+    details.cards = cardsMatched === theme.items.length;
     const nav = doc.querySelector("nav");
     const search = doc.querySelector("#searchInput");
     details.navbarSearch = !!nav && !!search && textOf(nav).includes(theme.label);
@@ -110,12 +160,16 @@ export async function gradeT1(html: string, theme: Theme): Promise<Grade> {
   } catch {
     // biarin semua details false kalau HTML-nya bikin jsdom crash
   }
-  const score = timedOut
-    ? 0
-    : (details.cards ? 5 : 0) +
-      (details.navbarSearch ? 5 : 0) +
-      (details.customCss ? 5 : 0) +
-      (details.semantic ? 5 : 0);
+  // CATATAN: kalau timedOut, JANGAN hard-zero skornya. details udah ngebaca DOM state
+  // apa adanya sebelum timeout kejadian (misal loop infinite di baris terakhir tapi
+  // cards-nya sempet kerender) — skor ini tetap kena cap 30% di server/api.ts lewat jalur
+  // fallback yang sama kayak kasus timeout lain, jadi gak perlu dipaksa 0 di sini juga.
+  const cardsPoints = (cardsMatched / theme.items.length) * 5;
+  const score =
+    cardsPoints +
+    (details.navbarSearch ? 5 : 0) +
+    (details.customCss ? 5 : 0) +
+    (details.semantic ? 5 : 0);
   return { score, max: 20, details, timedOut };
 }
 
@@ -214,8 +268,8 @@ export async function gradeT2(html: string, theme: Theme): Promise<Grade> {
   } catch {
     // biarin semua details false kalau script-nya crash
   }
-  const score = timedOut
-    ? 0
-    : (details.search ? 10 : 0) + (details.fetchRender ? 15 : 0) + (details.favorite ? 10 : 0);
+  // Sama kayak gradeT1: timedOut gak lagi hard-zero skor, biar gak over-punish kode yang
+  // sebenernya mayoritas bener tapi ketimpa cold start/kontensi server pas run bareng.
+  const score = (details.search ? 10 : 0) + (details.fetchRender ? 15 : 0) + (details.favorite ? 10 : 0);
   return { score, max: 35, details, timedOut };
 }

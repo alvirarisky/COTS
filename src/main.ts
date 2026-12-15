@@ -12,7 +12,7 @@ type Save = {
   code1: string;
   code2: string;
   chat: ChatMsg[];
-  t3Feedback: { question: Question; correct: boolean; expected: Answer; explanation: string }[];
+  t3Feedback: { question: Question; ratio: number; expected: Answer; explanation: string }[];
   receipt?: Receipt;
   receiptCode?: string;
 };
@@ -53,8 +53,35 @@ function say(text: string) {
   persist();
 }
 
+// Dipakai buat pesan Kak Rini yang muncul di tengah suatu layar (bukan abis submit/render ulang):
+// langsung nempel bubble baru ke panel chat yang lagi kebuka, bukan nunggu render() penuh.
+function sayLive(text: string) {
+  say(text);
+  const body = document.querySelector<HTMLDivElement>("#chatBody");
+  if (!body) return;
+  const bubble = document.createElement("div");
+  bubble.className = "bubble rini";
+  bubble.textContent = text;
+  body.appendChild(bubble);
+  body.scrollTop = body.scrollHeight;
+}
+
 function rupiah(n: number) {
   return "Rp" + n.toLocaleString("id-ID", { maximumFractionDigits: 0 });
+}
+
+function fallbackMessage(ticketLabel: string, rawScore: number, max: number, timedOut: boolean): string {
+  if (timedOut) {
+    return `Waduh, kayaknya ada kode di ${ticketLabel} yang nyangkut (infinite loop?) pas gue cek — eksekusinya ke-stop otomatis. Nilainya nol buat submission ini, tapi gue kasih kerangka cadangan biar tetap bisa lanjut.`;
+  }
+  const ratio = max > 0 ? rawScore / max : 0;
+  if (ratio <= 0) {
+    return `Waktu ${ticketLabel} abis dan belum ada yang kepegang sama sekali ya. Nggak apa-apa, gue kasih kerangka cadangan biar tetep lanjut — nilainya di-cap rendah.`;
+  }
+  if (ratio < 0.25) {
+    return `Progress ${ticketLabel} masih dikit banget pas waktu abis (skor ${rawScore}/${max}). Gue kasih kerangka cadangan biar lanjut, nilai di-cap rendah tapi nggak nol kok.`;
+  }
+  return `Dikit lagi beres sebenernya di ${ticketLabel} (skor ${rawScore}/${max})! Sayang waktunya abis duluan. Gue tetep kasih kerangka cadangan biar nilainya nggak keok banget.`;
 }
 
 const TICKET_META = [
@@ -75,6 +102,44 @@ function progressDots(run?: Run): string {
     return `<span class="seg ${st === "done" ? "done" : st === "active" ? "active" : ""}" title="${t.title}"></span>`;
   }).join("");
   return `<div class="progress-dots">${segs}</div>`;
+}
+
+function contextualChat(run: Run): ChatMsg[] {
+  const now = Date.now();
+  const msgs: ChatMsg[] = [
+    {
+      from: "rini",
+      text: `Eh balik lagi! 👋 Oke, gue inget — developer sebelumnya resign mendadak, project-nya nge-gantung, klien udah booking demo besok jam 9 pagi. Sesi kamu gue lanjutin dari progress terakhir ya.`,
+      at: now,
+    },
+  ];
+  if (run.t1.status === "done") {
+    msgs.push({
+      from: "rini",
+      text: `Tiket 1 udah kelar duluan, skor ${run.t1.score}/20${run.t1.fallback ? " (pakai kerangka cadangan)" : ""}.`,
+      at: now,
+    });
+  }
+  if (run.t2.status === "done") {
+    msgs.push({
+      from: "rini",
+      text: `Tiket 2 juga udah, skor ${run.t2.score}/35${run.t2.fallback ? " (pakai kerangka cadangan)" : ""}.`,
+      at: now,
+    });
+  }
+  if (run.t3.answers.length > 0) {
+    msgs.push({ from: "rini", text: `Tiket 3 udah jalan ${run.t3.answers.length}/6 soal.`, at: now });
+  }
+  const activeLabel =
+    run.t1.status === "active"
+      ? "Tiket 1"
+      : run.t2.status === "active"
+        ? "Tiket 2"
+        : run.t3.status === "active"
+          ? "Tiket 3"
+          : "papan tugas";
+  msgs.push({ from: "rini", text: `Lanjut dari ${activeLabel} ya. Semangat, waktunya jalan terus!`, at: now });
+  return msgs;
 }
 
 // ---------- screens ----------
@@ -110,14 +175,70 @@ function renderLanding() {
         <label>Nama lengkap<input name="name" required maxlength="80" autocomplete="off" /></label>
         <label>NIM<input name="student" required maxlength="40" autocomplete="off" /></label>
         <label>Kelas<input name="kelas" required maxlength="40" autocomplete="off" /></label>
+        <label>Kode akses (dari asprak/pengawas)<input name="accessCode" required maxlength="80" autocomplete="off" /></label>
         <button type="submit" class="primary">Mulai Magang</button>
       </form>
       <p class="err" id="landingErr"></p>
+      <div class="landing-extra" id="landingExtra">
+        <button type="button" id="showResume" class="link-btn">Udah pernah mulai? Masukin token</button>
+        <button type="button" id="hardReset" class="link-btn">Mulai ulang dari awal</button>
+      </div>
+      <div class="resume-box" id="resumeBox" style="display:none">
+        <label>Token lama<textarea id="resumeToken" rows="3" placeholder="Tempel token yang kamu simpan..."></textarea></label>
+        <button type="button" id="resumeBtn" class="primary">Lanjutkan Sesi</button>
+        <p class="err" id="resumeErr"></p>
+      </div>
     </div>`;
   app.appendChild(el);
 
   const chatBox = el.querySelector<HTMLDivElement>("#introChat")!;
   const form = el.querySelector<HTMLFormElement>("#heroForm")!;
+  const resumeBox = el.querySelector<HTMLDivElement>("#resumeBox")!;
+  const showResumeBtn = el.querySelector<HTMLButtonElement>("#showResume")!;
+  const hardResetBtn = el.querySelector<HTMLButtonElement>("#hardReset")!;
+
+  showResumeBtn.addEventListener("click", () => {
+    resumeBox.style.display = "flex";
+    hardResetBtn.style.display = "none";
+  });
+  hardResetBtn.addEventListener("click", () => {
+    resetAll();
+  });
+  el.querySelector("#resumeBtn")!.addEventListener("click", async () => {
+    const tokenInput = el.querySelector<HTMLTextAreaElement>("#resumeToken")!.value.trim();
+    const errEl = el.querySelector("#resumeErr")!;
+    if (!tokenInput) {
+      errEl.textContent = "Isi dulu tokennya.";
+      return;
+    }
+    try {
+      const { run, codeCheckpoint } = await call("resume", { token: tokenInput });
+      // Prioritasin checkpoint kode terakhir yang sempet ke-simpen server (lihat
+      // "checkpoint-code" di server/api.ts) — biar siswa gak harus ngetik ulang dari nol
+      // starter kalau sebelumnya udah lumayan jauh progress-nya pas PC-nya crash/ganti.
+      const code1 =
+        run.t1.status === "active"
+          ? codeCheckpoint?.code1 || (await import("./starters-client.js").then((m) => m.t1StarterClient(run.theme)))
+          : "";
+      const code2 =
+        run.t2.status === "active"
+          ? codeCheckpoint?.code2 || (await import("./starters-client.js").then((m) => m.t2StarterClient(run.theme)))
+          : "";
+      save = {
+        v: 1,
+        token: tokenInput,
+        run,
+        code1,
+        code2,
+        chat: contextualChat(run),
+        t3Feedback: [],
+      };
+      persist();
+      render();
+    } catch (err) {
+      errEl.textContent = (err as Error).message;
+    }
+  });
   const row = (inner: string) =>
     `<div class="row"><div class="avatar">R</div>${inner}</div>`;
 
@@ -136,8 +257,9 @@ function renderLanding() {
       student: String(fd.get("student") || ""),
       kelas: String(fd.get("kelas") || ""),
     };
+    const accessCode = String(fd.get("accessCode") || "");
     try {
-      const { token, run } = await call("start", { identity });
+      const { token, run } = await call("start", { identity, accessCode });
       save = {
         v: 1,
         token,
@@ -277,7 +399,10 @@ function ticketWorkspace(opts: {
     <p class="context">${opts.context}</p>
     <ul class="rules">${opts.rules.map((r) => `<li>${r}</li>`).join("")}</ul>
     <div class="editor-pane">
-      <textarea id="code" spellcheck="false">${escapeHtml(opts.code)}</textarea>
+      <div class="code-box">
+        <div class="line-numbers" id="lineNumbers">1</div>
+        <textarea id="code" spellcheck="false">${escapeHtml(opts.code)}</textarea>
+      </div>
       <iframe id="preview" sandbox="allow-scripts allow-same-origin allow-forms allow-modals"></iframe>
     </div>
     <div class="ws-actions">
@@ -286,24 +411,74 @@ function ticketWorkspace(opts: {
     </div>`;
   const textarea = el.querySelector<HTMLTextAreaElement>("#code")!;
   const preview = el.querySelector<HTMLIFrameElement>("#preview")!;
+  const lineNumbers = el.querySelector<HTMLDivElement>("#lineNumbers")!;
   const updatePreview = () => {
     const raw = textarea.value;
     preview.srcdoc = opts.harness ? wrapHarness(raw, save!.token) : raw;
+  };
+  const updateLineNumbers = () => {
+    const count = textarea.value.split("\n").length;
+    let out = "";
+    for (let i = 1; i <= count; i++) out += i + "\n";
+    lineNumbers.textContent = out;
+  };
+  textarea.addEventListener("scroll", () => {
+    lineNumbers.scrollTop = textarea.scrollTop;
+  });
+  textarea.addEventListener("keydown", (e) => {
+    if (e.key !== "Tab") return;
+    e.preventDefault();
+    const start = textarea.selectionStart;
+    const end = textarea.selectionEnd;
+    const value = textarea.value;
+    if (e.shiftKey) {
+      const lineStart = value.lastIndexOf("\n", start - 1) + 1;
+      if (value.slice(lineStart, lineStart + 2) === "  ") {
+        textarea.value = value.slice(0, lineStart) + value.slice(lineStart + 2);
+        const removed = Math.min(2, start - lineStart);
+        textarea.selectionStart = textarea.selectionEnd = Math.max(lineStart, start - removed);
+      }
+    } else {
+      textarea.value = value.slice(0, start) + "  " + value.slice(end);
+      textarea.selectionStart = textarea.selectionEnd = start + 2;
+    }
+    textarea.dispatchEvent(new Event("input"));
+  });
+  const which = opts.key === "t1" ? "code1" : "code2";
+  let checkpointTimer: number | undefined;
+  let lastCheckpointed = textarea.value;
+  const sendCheckpoint = () => {
+    if (textarea.value === lastCheckpointed) return;
+    lastCheckpointed = textarea.value;
+    call("checkpoint-code", { token: save!.token, which, code: textarea.value }).catch(() => {});
   };
   let debounce: number | undefined;
   textarea.addEventListener("input", () => {
     if (opts.key === "t1") save!.code1 = textarea.value;
     else save!.code2 = textarea.value;
     persist();
+    updateLineNumbers();
     window.clearTimeout(debounce);
     debounce = window.setTimeout(updatePreview, 350);
+    window.clearTimeout(checkpointTimer);
+    checkpointTimer = window.setTimeout(sendCheckpoint, 12000);
   });
+  textarea.addEventListener("blur", sendCheckpoint);
+  updateLineNumbers();
   updatePreview();
 
-  const deadline = (run as any)[opts.key].deadline as number;
+  // Buat Tiket 2, deadline sengaja belum beneran mulai pas kita baru nerima run ini (lihat
+  // komentar "ready" di server/api.ts) — nilainya masih 0 sampe kita confirm ke server
+  // kalau workspace-nya beneran udah kelihat, baru di situ clock-nya mulai jalan. Ini
+  // nyegah jam T2 kepotong waktu grading T1 (JSDOM + cold start) yang gak merata per siswa.
+  let deadline = (run as any)[opts.key].deadline as number;
   const timerEl = el.querySelector("#timer")!;
   let autoFired = false;
   const tick = () => {
+    if (deadline <= 0) {
+      timerEl.textContent = "--:--";
+      return;
+    }
     const ms = deadline - Date.now();
     if (ms <= 0) {
       timerEl.textContent = "00:00";
@@ -321,6 +496,23 @@ function ticketWorkspace(opts: {
   };
   tick();
   const timerHandle = window.setInterval(tick, 1000);
+  if (opts.key === "t2" && deadline === 0) {
+    void (async () => {
+      try {
+        const res = await call("ready", { token: save!.token, ticket: "t2" });
+        save!.token = res.token;
+        save!.run = res.run;
+        persist();
+        deadline = res.run.t2.deadline;
+      } catch {
+        // Gagal confirm "ready" (misal network kedip) — server tetep otomatis mulai
+        // ngitung deadline abis grace period meski ready gak kepanggil, jadi integritas
+        // skor aman; ini cuma estimasi tampilan jaga-jaga biar timer gak nyangkut di --:--.
+        deadline = Date.now() + 20 * 60 * 1000;
+      }
+      tick();
+    })();
+  }
 
   async function doSubmit(auto: boolean) {
     window.clearInterval(timerHandle);
@@ -367,18 +559,19 @@ function renderTicket1(): HTMLElement {
     code: save!.code1,
     harness: false,
     onSubmit: async (code) => {
-      const { run: newRun, token, details, fallback, fallbackCode } = await call("submit1", {
-        token: save!.token,
-        html: code,
-      });
+      const { run: newRun, token, details, fallback, fallbackCode, timedOut, rawScore, max } = await call(
+        "submit1",
+        { token: save!.token, html: code },
+      );
       save!.token = token;
       save!.run = newRun;
       if (fallback && fallbackCode) {
         save!.code1 = code;
-        say(
-          "Waduh, progress Tiket 1 kurang dari separuh pas waktu habis. Tenang, gue kasih kerangka cadangan biar tetap bisa lanjut — nilainya di-cap rendah ya, bukan nol 😭",
-        );
+        say(fallbackMessage("Tiket 1", rawScore, max, timedOut));
         save!.code2 = fallbackCode;
+      } else if (newRun.t1.score < 15) {
+        say(`Tiket 1 kelar, tapi skornya pas-pasan (${newRun.t1.score}/20). Yang penting jalan dulu, kita beresin sisanya pelan-pelan.`);
+        save!.code2 = code;
       } else {
         say(`Mantap, Tiket 1 kelar! Skor: ${newRun.t1.score}/20. Si Bootsy dari tim desain udah approve tampilannya 🎨`);
         save!.code2 = code;
@@ -403,16 +596,16 @@ function renderTicket2(): HTMLElement {
     code: save!.code2,
     harness: true,
     onSubmit: async (code) => {
-      const { run: newRun, token, fallback, fallbackCode } = await call("submit2", {
+      const { run: newRun, token, fallback, fallbackCode, timedOut, rawScore, max } = await call("submit2", {
         token: save!.token,
         html: code,
       });
       save!.token = token;
       save!.run = newRun;
       if (fallback && fallbackCode) {
-        say(
-          "Tiket 2 juga kena cap nilai rendah karena waktu habis dan progressnya belum separuh. Gue kasih kerangka cadangan, lanjut ke Tiket 3 aja dulu ya.",
-        );
+        say(fallbackMessage("Tiket 2", rawScore, max, timedOut));
+      } else if (newRun.t2.score < 25) {
+        say(`Tiket 2 beres, tapi skornya pas-pasan (${newRun.t2.score}/35). Lanjut ke Tiket 3 aja, masih bisa ngejar nilai di sana.`);
       } else {
         say(`Tiket 2 beres! Skor: ${newRun.t2.score}/35. NULL-07 bilang scriptnya oke 🤖`);
       }
@@ -447,6 +640,9 @@ function renderTicket3(): HTMLElement {
   }
 
   function renderQuestion(q: Question, index: number, total: number) {
+    if (index === 3) {
+      sayLive("Separuh jalan! 💪 Demo besok jam 9 kelihatan aman kalau ritme kamu kayak gini terus. Gas lanjut.");
+    }
     let formHtml = "";
     if (q.kind === "single") {
       formHtml = q.options
@@ -498,18 +694,20 @@ function renderTicket3(): HTMLElement {
         const res = await call("submit3", { token: save!.token, questionId: q.id, answer });
         save!.token = res.token;
         save!.run = res.run;
-        save!.t3Feedback.push({ question: q, correct: res.correct, expected: res.expected, explanation: res.explanation });
+        save!.t3Feedback.push({ question: q, ratio: res.ratio, expected: res.expected, explanation: res.explanation });
         persist();
-        showFeedback(res.correct, res.explanation);
+        showFeedback(res.ratio, res.explanation);
       } catch (err) {
         body.querySelector("#qErr")!.textContent = (err as Error).message;
       }
     });
   }
 
-  function showFeedback(correct: boolean, explanation: string) {
-    body.innerHTML = `<div class="feedback ${correct ? "ok" : "bad"}">
-      <span class="stamp-label">${correct ? "BENAR" : "BELUM TEPAT"}</span>
+  function showFeedback(ratio: number, explanation: string) {
+    const cls = ratio === 1 ? "ok" : ratio > 0 ? "partial" : "bad";
+    const label = ratio === 1 ? "BENAR" : ratio > 0 ? `SEBAGIAN BENAR (${Math.round(ratio * 100)}%)` : "BELUM TEPAT";
+    body.innerHTML = `<div class="feedback ${cls}">
+      <span class="stamp-label">${label}</span>
       <p>${explanation}</p>
       <button id="next" class="primary">Lanjut</button>
     </div>`;
@@ -553,17 +751,34 @@ function setupOrderList(list: Element, scope: Element) {
   });
 }
 
+function closingLine(name: string, total: number): string {
+  if (total >= 85) {
+    return `Kerja bagus, ${name}! Demo besok jam 9 pasti mulus berkat kamu — gue tinggal nyeduh kopi sambil mantengin klien manggut-manggut 🎉`;
+  }
+  if (total >= 60) {
+    return `Beres, ${name}! Demo besok jam 9 masih aman, meski ada beberapa PR kecil yang bakal gue beresin sebelum klien login. Makasih udah nolong hari ini 🙏`;
+  }
+  return `Oke, ${name}, ini yang bisa kekejar hari ini. Demo besok jam 9 mungkin agak deg-degan, tapi at least project-nya udah gak ngegantung total kayak pas lo dateng tadi. Progress tetap progress 💪`;
+}
+
 function renderReceipt(run: Run, receipt: Receipt, code: string): HTMLElement {
   const el = document.createElement("div");
   el.className = "workspace receipt";
+  const previewCode = save?.code2 ? wrapHarness(save.code2, save.token) : "";
   el.innerHTML = `<h2>Kode Bukti Hasil</h2>
-    <p>Kerja bagus, ${receipt.identity.name}! Demo besok jam 9 aman berkat kamu 🎉</p>
+    <p>${closingLine(receipt.identity.name, receipt.total)}</p>
     <table class="score-table">
       <tr><td>Tiket 1 — Bangun Tampilan</td><td>${receipt.t1Score}/20</td></tr>
       <tr><td>Tiket 2 — Bikin Interaktif</td><td>${receipt.t2Score}/35</td></tr>
       <tr><td>Tiket 3 — Sambungin ke Server</td><td>${receipt.t3Score}/45</td></tr>
       <tr class="total"><td>Total</td><td>${receipt.total}/100</td></tr>
     </table>
+    ${
+      previewCode
+        ? `<label>Ini yang kamu bangun di Tiket 2</label>
+           <iframe id="receiptPreview" class="receipt-preview" sandbox="allow-scripts allow-same-origin allow-forms"></iframe>`
+        : ""
+    }
     <label>Kode bukti hasil (kirim ke asprak)</label>
     <textarea readonly class="receipt-code">${code}</textarea>
     <button id="copyCode">Salin Kode</button>
@@ -575,6 +790,8 @@ function renderReceipt(run: Run, receipt: Receipt, code: string): HTMLElement {
   el.querySelector("#copyCode")!.addEventListener("click", () => {
     navigator.clipboard.writeText(code);
   });
+  const previewFrame = el.querySelector<HTMLIFrameElement>("#receiptPreview");
+  if (previewFrame) previewFrame.srcdoc = previewCode;
   el.querySelector("#verifyBtn")!.addEventListener("click", async () => {
     const input = el.querySelector<HTMLTextAreaElement>("#verifyInput")!.value.trim();
     const out = el.querySelector("#verifyResult")!;

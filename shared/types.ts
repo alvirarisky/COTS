@@ -28,14 +28,20 @@ export type Ticket2State = {
   status: TicketStatus;
   fallback: boolean;
   score: number;
+  // deadline 0 = belum beneran mulai jalan (nunggu client confirm lewat action "ready",
+  // atau nunggu grace period abis). Lihat effectiveDeadline() di server/api.ts.
   deadline: number;
+  activatedAt: number;
   favorites: string[];
 };
 export type Ticket3State = {
   status: TicketStatus;
   fallback: boolean;
-  answers: boolean[];
+  // Skor per-soal 0..1 (partial credit buat match/order), bukan boolean lagi.
+  answers: number[];
+  questionIds: string[];
   deadline: number;
+  activatedAt: number;
 };
 
 export type Run = {

@@ -6,8 +6,8 @@ import { handle } from "./api.js";
 
 try {
   for (const line of readFileSync(".env", "utf8").split("\n")) {
-    const m = /^RUN_SIGNING_SECRET=(.+)$/.exec(line);
-    if (m && !process.env.RUN_SIGNING_SECRET) process.env.RUN_SIGNING_SECRET = m[1];
+    const m = /^([A-Z_][A-Z0-9_]*)=(.*)$/.exec(line.trim());
+    if (m && !process.env[m[1]]) process.env[m[1]] = m[2];
   }
 } catch {}
 if (!process.env.RUN_SIGNING_SECRET)
